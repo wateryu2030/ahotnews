@@ -138,13 +138,15 @@ class DeepSearchAgent:
             logger.warning(f"  ⚠️  未知的搜索工具: {tool_name}，使用默认基础搜索")
             return self.search_agency.basic_search_news(query)
     
-    def research(self, query: str, save_report: bool = True) -> str:
+    def research(self, query: str, save_report: bool = True, resume_from_checkpoint: bool = True, 
+                 query_id: Optional[str] = None) -> str:
         """
-        执行深度研究
+        执行深度研究（支持断点续传）
         
         Args:
             query: 研究查询
             save_report: 是否保存报告到文件
+            resume_from_checkpoint: 是否从检查点恢复
             
         Returns:
             最终报告内容
@@ -153,19 +155,100 @@ class DeepSearchAgent:
         logger.info(f"开始深度研究: {query}")
         logger.info(f"{'='*60}")
         
+        # 初始化历史记录管理器
         try:
-            # Step 1: 生成报告结构
-            self._generate_report_structure(query)
+            from utils.history_manager import get_history_manager
+            history_mgr = get_history_manager()
             
-            # Step 2: 处理每个段落
-            self._process_paragraphs()
+            # 如果没有提供query_id，检查是否已有相同查询
+            if not query_id:
+                existing_query_id = history_mgr.check_query_exists(query, 'query')
+                if existing_query_id:
+                    logger.info(f"📋 发现已有相同查询记录: {existing_query_id}")
+                    query_id = existing_query_id
+                else:
+                    # 创建新查询记录
+                    query_id = history_mgr.save_query(query, 'query', status='running', progress=0)
+                    logger.info(f"📋 已创建查询记录: {query_id}")
+            else:
+                # 更新现有查询状态
+                history_mgr.update_query_status(query_id, 'running', progress=0)
+        except Exception as e:
+            logger.warning(f"历史记录保存失败（继续执行）: {e}")
+            history_mgr = None
+            query_id = None
+        
+        try:
+            # 检查是否有检查点可恢复
+            start_from_paragraph = 0
+            if resume_from_checkpoint and self.config.SAVE_INTERMEDIATE_STATES:
+                checkpoint_path = self._find_latest_checkpoint(query)
+                if checkpoint_path:
+                    logger.info(f"📂 发现检查点: {checkpoint_path}")
+                    checkpoint_data = self._load_checkpoint(checkpoint_path)
+                    if checkpoint_data:
+                        # 恢复状态
+                        from .state import State
+                        self.state = State.from_dict(checkpoint_data.get("state", {}))
+                        # 找到第一个未完成的段落
+                        for i, para in enumerate(self.state.paragraphs):
+                            if not para.research.is_completed:
+                                start_from_paragraph = i
+                                break
+                        logger.info(f"🔄 从段落 {start_from_paragraph + 1} 恢复执行")
+            
+            # Step 1: 生成报告结构（如果还没有）
+            if not self.state.paragraphs:
+                self._generate_report_structure(query)
+                # 保存检查点
+                if self.config.SAVE_INTERMEDIATE_STATES:
+                    self._save_checkpoint("report_structure_generated")
+            
+            # Step 2: 处理每个段落（从断点开始）
+            self._process_paragraphs(start_from=start_from_paragraph)
+            
+            # 更新进度
+            if history_mgr and query_id:
+                try:
+                    total = len(self.state.paragraphs)
+                    completed = sum(1 for p in self.state.paragraphs if p.research.is_completed)
+                    progress = int((completed / total * 100)) if total > 0 else 0
+                    history_mgr.update_query_status(query_id, 'running', progress=progress)
+                except:
+                    pass
             
             # Step 3: 生成最终报告
             final_report = self._generate_final_report()
             
             # Step 4: 保存报告
+            report_filepath = None
             if save_report:
-                self._save_report(final_report)
+                report_filepath = self._save_report(final_report, query_id=query_id)
+            
+            # 保存报告记录到数据库
+            if history_mgr and query_id and report_filepath:
+                try:
+                    report_id = history_mgr.save_report(
+                        query_id=query_id,
+                        report_type='query',
+                        file_path=report_filepath,
+                        title=self.state.query,
+                        metadata={'paragraph_count': len(self.state.paragraphs)}
+                    )
+                    logger.info(f"📋 报告记录已保存: {report_id}")
+                except Exception as e:
+                    logger.warning(f"保存报告记录失败: {e}")
+            
+            # 更新查询状态为完成
+            if history_mgr and query_id:
+                try:
+                    history_mgr.update_query_status(query_id, 'completed', progress=100)
+                except:
+                    pass
+            
+            # 清理检查点
+            if self.config.SAVE_INTERMEDIATE_STATES:
+                self._cleanup_checkpoints()
             
             logger.info(f"\n{'='*60}")
             logger.info("深度研究完成！")
@@ -177,6 +260,17 @@ class DeepSearchAgent:
             import traceback
             error_traceback = traceback.format_exc()
             logger.error(f"研究过程中发生错误: {str(e)} \n错误堆栈: {error_traceback}")
+            
+            # 更新查询状态为失败
+            if history_mgr and query_id:
+                try:
+                    history_mgr.update_query_status(query_id, 'failed', error_message=str(e))
+                except:
+                    pass
+            
+            # 保存检查点以便恢复
+            if self.config.SAVE_INTERMEDIATE_STATES:
+                self._save_checkpoint("error_occurred")
             raise e
     
     def _generate_report_structure(self, query: str):
@@ -194,25 +288,50 @@ class DeepSearchAgent:
             _message += f"\n  {i}. {paragraph.title}"
         logger.info(_message)
     
-    def _process_paragraphs(self):
-        """处理所有段落"""
+    def _process_paragraphs(self, start_from: int = 0):
+        """处理所有段落
+        
+        Args:
+            start_from: 从哪个段落开始处理（用于断点续传）
+        """
         total_paragraphs = len(self.state.paragraphs)
         
-        for i in range(total_paragraphs):
+        for i in range(start_from, total_paragraphs):
             logger.info(f"\n[步骤 2.{i+1}] 处理段落: {self.state.paragraphs[i].title}")
             logger.info("-" * 50)
             
-            # 初始搜索和总结
-            self._initial_search_and_summary(i)
+            # 如果段落已完成，跳过
+            if self.state.paragraphs[i].research.is_completed:
+                logger.info(f"  段落 {i+1} 已完成，跳过")
+                continue
             
-            # 反思循环
-            self._reflection_loop(i)
-            
-            # 标记段落完成
-            self.state.paragraphs[i].research.mark_completed()
-            
-            progress = (i + 1) / total_paragraphs * 100
-            logger.info(f"段落处理完成 ({progress:.1f}%)")
+            try:
+                # 初始搜索和总结
+                self._initial_search_and_summary(i)
+                
+                # 保存检查点（初始搜索后）
+                if self.config.SAVE_INTERMEDIATE_STATES:
+                    self._save_checkpoint(f"paragraph_{i}_initial_search")
+                
+                # 反思循环
+                self._reflection_loop(i)
+                
+                # 标记段落完成
+                self.state.paragraphs[i].research.mark_completed()
+                
+                # 保存检查点（段落完成后）
+                if self.config.SAVE_INTERMEDIATE_STATES:
+                    self._save_checkpoint(f"paragraph_{i}_completed")
+                
+                progress = (i + 1) / total_paragraphs * 100
+                logger.info(f"段落处理完成 ({progress:.1f}%)")
+                
+            except Exception as e:
+                logger.error(f"处理段落 {i+1} 时发生错误: {e}")
+                # 保存检查点以便恢复
+                if self.config.SAVE_INTERMEDIATE_STATES:
+                    self._save_checkpoint(f"paragraph_{i}_error")
+                raise
     
     def _initial_search_and_summary(self, paragraph_index: int):
         """执行初始搜索和总结"""
@@ -286,6 +405,10 @@ class DeepSearchAgent:
         # 更新状态中的搜索历史
         paragraph.research.add_search_results(search_query, search_results)
         
+        # 初始搜索后立即保存检查点
+        if self.config.SAVE_INTERMEDIATE_STATES:
+            self._save_checkpoint(f"paragraph_{paragraph_index}_after_search")
+        
         # 生成初始总结
         logger.info("  - 生成初始总结...")
         summary_input = {
@@ -303,6 +426,10 @@ class DeepSearchAgent:
         )
         
         logger.info("  - 初始总结完成")
+        
+        # 初始总结后立即保存检查点
+        if self.config.SAVE_INTERMEDIATE_STATES:
+            self._save_checkpoint(f"paragraph_{paragraph_index}_after_initial_summary")
     
     def _reflection_loop(self, paragraph_index: int):
         """执行反思循环"""
@@ -377,6 +504,10 @@ class DeepSearchAgent:
             # 更新搜索历史
             paragraph.research.add_search_results(search_query, search_results)
             
+            # 反思搜索后立即保存检查点
+            if self.config.SAVE_INTERMEDIATE_STATES:
+                self._save_checkpoint(f"paragraph_{paragraph_index}_reflection_{reflection_i + 1}_after_search")
+            
             # 生成反思总结
             reflection_summary_input = {
                 "title": paragraph.title,
@@ -394,6 +525,10 @@ class DeepSearchAgent:
             )
             
             logger.info(f"    反思 {reflection_i + 1} 完成")
+            
+            # 每次反思迭代后立即保存检查点
+            if self.config.SAVE_INTERMEDIATE_STATES:
+                self._save_checkpoint(f"paragraph_{paragraph_index}_reflection_{reflection_i + 1}")
     
     def _generate_final_report(self) -> str:
         """生成最终报告"""
@@ -421,10 +556,19 @@ class DeepSearchAgent:
         self.state.mark_completed()
         
         logger.info("最终报告生成完成")
+        
+        # 最终报告生成后立即保存检查点
+        if self.config.SAVE_INTERMEDIATE_STATES:
+            self._save_checkpoint("final_report_generated")
+        
         return final_report
     
-    def _save_report(self, report_content: str):
-        """保存报告到文件"""
+    def _save_report(self, report_content: str, query_id: Optional[str] = None) -> str:
+        """保存报告到文件
+        
+        Returns:
+            保存的文件路径
+        """
         # 生成文件名
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         query_safe = "".join(c for c in self.state.query if c.isalnum() or c in (' ', '-', '_')).rstrip()
@@ -445,6 +589,8 @@ class DeepSearchAgent:
             state_filepath = os.path.join(self.config.OUTPUT_DIR, state_filename)
             self.state.save_to_file(state_filepath)
             logger.info(f"状态已保存到: {state_filepath}")
+        
+        return filepath
     
     def get_progress_summary(self) -> Dict[str, Any]:
         """获取进度摘要"""
@@ -459,6 +605,59 @@ class DeepSearchAgent:
         """保存状态到文件"""
         self.state.save_to_file(filepath)
         logger.info(f"状态已保存到 {filepath}")
+    
+    def _save_checkpoint(self, step_name: str = ""):
+        """保存检查点"""
+        try:
+            from .utils.checkpoint import CheckpointManager
+            checkpoint_mgr = CheckpointManager(self.config.OUTPUT_DIR)
+            
+            # 找到当前正在处理的段落索引
+            current_para_index = None
+            for i, para in enumerate(self.state.paragraphs):
+                if not para.research.is_completed:
+                    current_para_index = i
+                    break
+            
+            checkpoint_path = checkpoint_mgr.save_checkpoint(
+                self, 
+                self.state.query, 
+                step_name,
+                current_para_index
+            )
+            return checkpoint_path
+        except Exception as e:
+            logger.warning(f"保存检查点失败: {e}")
+            return None
+    
+    def _find_latest_checkpoint(self, query: str):
+        """查找最新的检查点"""
+        try:
+            from .utils.checkpoint import CheckpointManager
+            checkpoint_mgr = CheckpointManager(self.config.OUTPUT_DIR)
+            return checkpoint_mgr.find_latest_checkpoint(query)
+        except Exception as e:
+            logger.warning(f"查找检查点失败: {e}")
+            return None
+    
+    def _load_checkpoint(self, checkpoint_path):
+        """加载检查点"""
+        try:
+            from .utils.checkpoint import CheckpointManager
+            checkpoint_mgr = CheckpointManager(self.config.OUTPUT_DIR)
+            return checkpoint_mgr.load_checkpoint(checkpoint_path)
+        except Exception as e:
+            logger.warning(f"加载检查点失败: {e}")
+            return None
+    
+    def _cleanup_checkpoints(self):
+        """清理旧检查点"""
+        try:
+            from .utils.checkpoint import CheckpointManager
+            checkpoint_mgr = CheckpointManager(self.config.OUTPUT_DIR)
+            checkpoint_mgr.cleanup_old_checkpoints(keep_recent=3)
+        except Exception as e:
+            logger.warning(f"清理检查点失败: {e}")
 
 
 def create_agent() -> DeepSearchAgent:
